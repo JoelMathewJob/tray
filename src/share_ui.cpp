@@ -17,9 +17,10 @@ static inline int ClampInt(int val, int low, int high) {
 }
 
 static HWND s_shareHwnd = nullptr;
+static std::mutex s_shareStateMutex;
 static std::vector<std::wstring> s_activeFilePaths;
 static std::wstring s_statusMessage = L"Ready to share";
-static bool s_isTransferring = false;
+static std::atomic<bool> s_isTransferring{false};
 
 // Source picker popup state
 static bool s_showSourcePicker = false;
@@ -83,6 +84,7 @@ static std::wstring GetFileNameOnly(const std::wstring& path)
 void SetShareActiveFile(const std::wstring& path)
 {
     s_showSourcePicker = false;
+    std::lock_guard<std::mutex> lock(s_shareStateMutex);
     s_isExpiredFailure = false;
     s_lastFailedFiles.clear();
     if (path.empty()) {
@@ -119,7 +121,7 @@ static std::vector<std::wstring> PickFilesFromComputer(HWND hwnd)
     ofn.nMaxFile = static_cast<DWORD>(buffer.size());
     ofn.lpstrFilter = L"All Files (*.*)\0*.*\0";
     ofn.nFilterIndex = 1;
-    ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_ALLOWMULTISELECT | OFN_EXPLORER;
+    ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_ALLOWMULTISELECT | OFN_EXPLORER | OFN_NOCHANGEDIR;
 
     if (GetOpenFileNameW(&ofn)) {
         const wchar_t* p = buffer.data();
@@ -148,39 +150,53 @@ static void StartSendFiles(HWND hwnd, DiscoveredPeer targetPeer, const std::vect
     if (filePaths.empty()) return;
 
     s_isTransferring = true;
-    s_isExpiredFailure = false;
-    s_lastFailedFiles.clear();
-
     std::wstring dispName = GetFileNameOnly(filePaths[0]);
     if (filePaths.size() > 1) {
         dispName += L" (+" + std::to_wstring(filePaths.size() - 1) + L" files)";
     }
-    s_statusMessage = L"Requesting transfer to " + targetPeer.name + L"...";
+    {
+        std::lock_guard<std::mutex> lock(s_shareStateMutex);
+        s_isExpiredFailure = false;
+        s_lastFailedFiles.clear();
+        s_statusMessage = L"Requesting transfer to " + targetPeer.name + L"...";
+    }
     if (IsWindow(hwnd)) InvalidateRect(hwnd, nullptr, FALSE);
 
     std::thread([hwnd, targetPeer, filePaths, dispName]() {
-        std::string err;
+        bool ok = false;
         bool expired = false;
-        bool ok = NetworkManager::Instance().SendFilesToPeer(targetPeer.ip, filePaths, err, expired, targetPeer.port);
+        std::string err;
+        try {
+            ok = NetworkManager::Instance().SendFilesToPeer(targetPeer.ip, filePaths, err, expired, targetPeer.port);
+        } catch (const std::exception& e) {
+            err = std::string("Transfer error: ") + e.what();
+            ok = false;
+        } catch (...) {
+            err = "Unexpected error during file transfer.";
+            ok = false;
+        }
+
         s_isTransferring = false;
-        if (ok) {
-            s_statusMessage = L"Transfer to " + targetPeer.name + L" completed successfully!";
-            s_isExpiredFailure = false;
-            s_lastFailedFiles.clear();
-            s_activeFilePaths.clear();
-        } else {
-            if (expired) {
-                s_isExpiredFailure = true;
-                s_lastFailedPeer = targetPeer;
-                s_lastFailedFiles = filePaths;
-                s_statusMessage = L"Transfer expired: " + targetPeer.name + L" did not respond.";
-            } else {
-                std::wstring wErr(err.begin(), err.end());
-                s_statusMessage = L"Transfer failed: " + wErr;
+        {
+            std::lock_guard<std::mutex> lock(s_shareStateMutex);
+            if (ok) {
+                s_statusMessage = L"Transfer to " + targetPeer.name + L" completed successfully!";
                 s_isExpiredFailure = false;
                 s_lastFailedFiles.clear();
+                s_activeFilePaths.clear();
+            } else {
+                if (expired) {
+                    s_isExpiredFailure = true;
+                    s_lastFailedPeer = targetPeer;
+                    s_lastFailedFiles = filePaths;
+                    s_statusMessage = L"Transfer expired: " + targetPeer.name + L" did not respond.";
+                } else {
+                    s_statusMessage = L"Transfer failed: " + Utf8ToWide(err);
+                    s_isExpiredFailure = false;
+                    s_lastFailedFiles.clear();
+                }
+                s_activeFilePaths.clear();
             }
-            s_activeFilePaths.clear();
         }
         if (IsWindow(hwnd)) {
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -321,14 +337,15 @@ void RenderShareTab(HDC hdc, int width, int height, bool isDark, int dockEdge)
 
         if (s_cachedQrGrid > 0) {
             int qrGrid = s_cachedQrGrid;
-            int margin = 8;
+            int margin = 12;
             int usableSize = qrCardSize - margin * 2;
             int modulePixel = usableSize / qrGrid;
             if (modulePixel < 1) modulePixel = 1;
             int offsetLeft = qrCardX + (qrCardSize - modulePixel * qrGrid) / 2;
             int offsetTop = qrCardY + (qrCardSize - modulePixel * qrGrid) / 2;
 
-            HBRUSH blackBr = CreateSolidBrush(RGB(0, 0, 0));
+            // Use near-black RGB(10, 12, 16) instead of pure RGB(0,0,0) so DWM alpha keying keeps QR modules 100% opaque in Dark Mode
+            HBRUSH blackBr = CreateSolidBrush(RGB(10, 12, 16));
             for (int y = 0; y < qrGrid; y++) {
                 for (int x = 0; x < qrGrid; x++) {
                     if (s_cachedQrModules[y][x]) {
@@ -559,7 +576,14 @@ void RenderShareTab(HDC hdc, int width, int height, bool isDark, int dockEdge)
 
                     SelectObject(hdc, secFont);
                     SetTextColor(hdc, isDark ? RGB(180, 195, 220) : RGB(60, 75, 95));
-                    std::wstring label = s_statusMessage;
+                    std::wstring label;
+                    if (g_transfer.isTransferring) {
+                        int pct = static_cast<int>(g_transfer.progress.load() * 100.0f);
+                        label = (g_transfer.isSending ? L"Sending " : L"Receiving ") + g_transfer.GetFileName() + L" (" + std::to_wstring(pct) + L"%)";
+                    } else {
+                        std::lock_guard<std::mutex> lock(s_shareStateMutex);
+                        label = s_statusMessage;
+                    }
                     if (label.empty() || label == L"Ready to share") {
                         label = L"Click on any nearby PC on the radar to send files";
                     }
@@ -618,14 +642,14 @@ void RenderShareTab(HDC hdc, int width, int height, bool isDark, int dockEdge)
 
         if (s_cachedQrGrid > 0) {
             int qrGrid = s_cachedQrGrid;
-            int margin = 8;
+            int margin = 12;
             int usableSize = qrCardSize - margin * 2;
             int modulePixel = usableSize / qrGrid;
             if (modulePixel < 1) modulePixel = 1;
             int offsetLeft = qrCardX + (qrCardSize - modulePixel * qrGrid) / 2;
             int offsetTop = qrCardY + (qrCardSize - modulePixel * qrGrid) / 2;
 
-            HBRUSH blackBr = CreateSolidBrush(RGB(0, 0, 0));
+            HBRUSH blackBr = CreateSolidBrush(RGB(10, 12, 16));
             for (int y = 0; y < qrGrid; y++) {
                 for (int x = 0; x < qrGrid; x++) {
                     if (s_cachedQrModules[y][x]) {
@@ -814,7 +838,14 @@ void RenderShareTab(HDC hdc, int width, int height, bool isDark, int dockEdge)
                     DrawRoundedRect(hdc, statusRc, 6, sBg, sBorder, 1);
                     SelectObject(hdc, secFont);
                     SetTextColor(hdc, isDark ? RGB(180, 195, 220) : RGB(60, 75, 95));
-                    std::wstring label = s_statusMessage;
+                    std::wstring label;
+                    if (g_transfer.isTransferring) {
+                        int pct = static_cast<int>(g_transfer.progress.load() * 100.0f);
+                        label = (g_transfer.isSending ? L"Sending " : L"Receiving ") + g_transfer.GetFileName() + L" (" + std::to_wstring(pct) + L"%)";
+                    } else {
+                        std::lock_guard<std::mutex> lock(s_shareStateMutex);
+                        label = s_statusMessage;
+                    }
                     if (label.empty() || label == L"Ready to share") {
                         label = L"Click nearby PC to send";
                     }

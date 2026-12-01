@@ -18,6 +18,8 @@
 #include <sstream>
 #include <algorithm>
 #include <iostream>
+#include <cstdint>
+#include <cstdlib>
 
 #pragma comment(lib, "Ws2_32.lib")
 
@@ -25,11 +27,40 @@ namespace httplib {
 
 using Headers = std::map<std::string, std::string>;
 
+namespace detail {
+inline bool sendAll(SOCKET sock, const char* data, size_t len) {
+    size_t sentTotal = 0;
+    while (sentTotal < len) {
+        size_t chunk = (std::min)(len - sentTotal, static_cast<size_t>(262144));
+        int n = ::send(sock, data + sentTotal, static_cast<int>(chunk), 0);
+        if (n <= 0) return false;
+        sentTotal += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+inline std::string toLowerCopy(const std::string& s) {
+    std::string out = s;
+    std::transform(out.begin(), out.end(), out.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return out;
+}
+} // namespace detail
+
 struct MultipartFormData {
     std::string name;
     std::string content;
     std::string filename;
     std::string content_type;
+    std::wstring temp_file_path;
+    uint64_t file_size = 0;
+};
+
+struct MultipartStreamFile {
+    std::string name;
+    std::wstring file_path;
+    std::string filename;
+    std::string content_type;
+    uint64_t file_size = 0;
 };
 
 using MultipartFormDataItems = std::vector<MultipartFormData>;
@@ -81,11 +112,23 @@ struct Response {
     int status = 200;
     std::string body;
     std::map<std::string, std::string> headers;
+    std::wstring stream_file_path;
+    uint64_t stream_file_size = 0;
 
     void set_content(const std::string& s, const char* content_type) {
+        stream_file_path.clear();
+        stream_file_size = 0;
         body = s;
         headers["Content-Type"] = content_type ? content_type : "text/plain";
         headers["Content-Length"] = std::to_string(body.size());
+    }
+
+    void set_file_stream(const std::wstring& path, uint64_t size, const char* content_type) {
+        body.clear();
+        stream_file_path = path;
+        stream_file_size = size;
+        headers["Content-Type"] = content_type ? content_type : "application/octet-stream";
+        headers["Content-Length"] = std::to_string(size);
     }
 
     void set_header(const std::string& key, const std::string& val) {
@@ -94,6 +137,7 @@ struct Response {
 };
 
 using Handler = std::function<void(const Request&, Response&)>;
+using UploadProgressCallback = std::function<void(uint64_t received, uint64_t total, const std::string& filename)>;
 
 class Server {
 private:
@@ -102,6 +146,9 @@ private:
     std::atomic<bool> m_running{false};
     SOCKET m_listenSock = INVALID_SOCKET;
     std::mutex m_mutex;
+    std::function<std::wstring()> m_tempDirProvider;
+    UploadProgressCallback m_uploadProgressCb;
+    std::atomic<uint64_t> m_tempFileSeq{1};
 
 public:
     Server() {
@@ -124,6 +171,16 @@ public:
         m_postHandlers[pattern] = handler;
     }
 
+    void set_upload_temp_dir_provider(std::function<std::wstring()> provider) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_tempDirProvider = std::move(provider);
+    }
+
+    void set_upload_progress_callback(UploadProgressCallback cb) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_uploadProgressCb = std::move(cb);
+    }
+
     void stop() {
         m_running = false;
         if (m_listenSock != INVALID_SOCKET) {
@@ -138,7 +195,11 @@ public:
             if (s == INVALID_SOCKET) continue;
 
             int opt = 1;
+#ifdef SO_EXCLUSIVEADDRUSE
+            setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&opt), sizeof(opt));
+#else
             setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&opt), sizeof(opt));
+#endif
 
             sockaddr_in addr = {};
             addr.sin_family = AF_INET;
@@ -182,7 +243,10 @@ public:
             int clientPort = ntohs(clientAddr.sin_port);
 
             std::thread([this, clientSock, ipStr, clientPort]() {
-                handleConnection(clientSock, ipStr, clientPort);
+                try {
+                    handleConnection(clientSock, ipStr, clientPort);
+                } catch (...) {}
+                shutdown(clientSock, SD_SEND);
                 closesocket(clientSock);
             }).detach();
         }
@@ -198,114 +262,245 @@ public:
     }
 
 private:
-    void parseMultipart(Request& req, const std::string& boundary) {
-        std::string delim = "--" + boundary;
-        size_t pos = 0;
-        while ((pos = req.body.find(delim, pos)) != std::string::npos) {
-            pos += delim.size();
-            if (req.body.substr(pos, 2) == "--") break; // end
-            if (req.body.substr(pos, 2) == "\r\n") pos += 2;
-
-            size_t headEnd = req.body.find("\r\n\r\n", pos);
-            if (headEnd == std::string::npos) break;
-
-            std::string partHeaders = req.body.substr(pos, headEnd - pos);
-            pos = headEnd + 4;
-
-            size_t nextDelim = req.body.find(delim, pos);
-            if (nextDelim == std::string::npos) break;
-
-            size_t bodyLen = nextDelim - pos;
-            if (bodyLen >= 2 && req.body.substr(pos + bodyLen - 2, 2) == "\r\n")
-                bodyLen -= 2;
-
-            std::string partBody = req.body.substr(pos, bodyLen);
-
-            MultipartFormData file;
-            file.content = std::move(partBody);
-
-            // Parse headers like: Content-Disposition: form-data; name="file"; filename="abc.txt"
-            size_t namePos = partHeaders.find("name=\"");
-            if (namePos != std::string::npos) {
-                namePos += 6;
-                size_t nameEnd = partHeaders.find("\"", namePos);
-                if (nameEnd != std::string::npos)
-                    file.name = partHeaders.substr(namePos, nameEnd - namePos);
-            }
-            size_t fnPos = partHeaders.find("filename=\"");
-            if (fnPos != std::string::npos) {
-                fnPos += 10;
-                size_t fnEnd = partHeaders.find("\"", fnPos);
-                if (fnEnd != std::string::npos)
-                    file.filename = partHeaders.substr(fnPos, fnEnd - fnPos);
-            }
-            size_t ctPos = partHeaders.find("Content-Type: ");
-            if (ctPos != std::string::npos) {
-                ctPos += 14;
-                size_t ctEnd = partHeaders.find("\r\n", ctPos);
-                if (ctEnd != std::string::npos)
-                    file.content_type = partHeaders.substr(ctPos, ctEnd - ctPos);
-            }
-
-            if (!file.name.empty() || !file.filename.empty()) {
-                req.files[file.name] = file;
-                req.file_list.push_back(file);
-            }
-            pos = nextDelim;
+    std::wstring getUploadTempDir() {
+        std::function<std::wstring()> prov;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            prov = m_tempDirProvider;
         }
+        if (prov) return prov();
+        wchar_t tmp[MAX_PATH] = {0};
+        GetTempPathW(MAX_PATH, tmp);
+        std::wstring d = tmp;
+        if (!d.empty() && d.back() == L'\\') d.pop_back();
+        return d;
+    }
+
+    bool parseMultipartStreaming(SOCKET sock, std::string& buf, bool hasContentLength, uint64_t contentLength,
+                                 Request& req, const std::string& boundary, std::vector<std::wstring>& createdTempFiles) {
+        std::string delim = "--" + boundary;
+        std::string searchStr = "\r\n" + delim;
+        uint64_t bytesProcessedFromSock = buf.size();
+        uint64_t remainingToRead = (hasContentLength && contentLength > buf.size()) ? (contentLength - buf.size()) : 0;
+        if (!hasContentLength) remainingToRead = (std::numeric_limits<uint64_t>::max)();
+
+        UploadProgressCallback progressCb;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            progressCb = m_uploadProgressCb;
+        }
+        ULONGLONG lastProgressTick = 0;
+
+        std::vector<char> recvTmp(65536);
+        auto recvMore = [&]() -> bool {
+            if (remainingToRead == 0) return false;
+            size_t toRead = static_cast<size_t>((std::min)(remainingToRead, static_cast<uint64_t>(recvTmp.size())));
+            int n = recv(sock, recvTmp.data(), static_cast<int>(toRead), 0);
+            if (n <= 0) {
+                remainingToRead = 0;
+                return false;
+            }
+            buf.append(recvTmp.data(), n);
+            if (hasContentLength) remainingToRead -= static_cast<uint64_t>(n);
+            bytesProcessedFromSock += static_cast<uint64_t>(n);
+            return true;
+        };
+
+        std::wstring tempDir = getUploadTempDir();
+        CreateDirectoryW(tempDir.c_str(), nullptr);
+
+        enum State { EXPECT_BOUNDARY, READ_HEADERS, READ_BODY };
+        State state = EXPECT_BOUNDARY;
+        bool finishedCleanly = false;
+
+        while (true) {
+            if (state == EXPECT_BOUNDARY) {
+                while (true) {
+                    size_t pos = buf.find(delim);
+                    if (pos != std::string::npos) {
+                        while (buf.size() < pos + delim.size() + 2) {
+                            if (!recvMore()) break;
+                        }
+                        if (buf.size() >= pos + delim.size() + 2) {
+                            if (buf.compare(pos + delim.size(), 2, "--") == 0) {
+                                // Closing boundary reached; drain any trailing CRLF
+                                while (remainingToRead > 0 && remainingToRead <= 16) {
+                                    if (!recvMore()) break;
+                                }
+                                finishedCleanly = true;
+                                return true;
+                            }
+                            if (buf.compare(pos + delim.size(), 2, "\r\n") == 0) {
+                                buf.erase(0, pos + delim.size() + 2);
+                                state = READ_HEADERS;
+                                break;
+                            }
+                            if (buf[pos + delim.size()] == '\n') {
+                                buf.erase(0, pos + delim.size() + 1);
+                                state = READ_HEADERS;
+                                break;
+                            }
+                        }
+                        return false;
+                    }
+                    if (buf.size() > delim.size()) {
+                        buf.erase(0, buf.size() - (delim.size() - 1));
+                    }
+                    if (!recvMore()) {
+                        return finishedCleanly;
+                    }
+                }
+            } else if (state == READ_HEADERS) {
+                size_t headEnd = std::string::npos;
+                while ((headEnd = buf.find("\r\n\r\n")) == std::string::npos) {
+                    if (buf.size() > 65536 || !recvMore()) return false;
+                }
+                std::string partHeaders = buf.substr(0, headEnd);
+                buf.erase(0, headEnd + 4);
+
+                MultipartFormData file;
+                size_t namePos = partHeaders.find("name=\"");
+                if (namePos != std::string::npos) {
+                    namePos += 6;
+                    size_t nameEnd = partHeaders.find("\"", namePos);
+                    if (nameEnd != std::string::npos)
+                        file.name = partHeaders.substr(namePos, nameEnd - namePos);
+                }
+                size_t fnPos = partHeaders.find("filename=\"");
+                if (fnPos != std::string::npos) {
+                    fnPos += 10;
+                    size_t fnEnd = partHeaders.find("\"", fnPos);
+                    if (fnEnd != std::string::npos)
+                        file.filename = partHeaders.substr(fnPos, fnEnd - fnPos);
+                }
+                std::string lowerHdrs = detail::toLowerCopy(partHeaders);
+                size_t ctPos = lowerHdrs.find("content-type:");
+                if (ctPos != std::string::npos) {
+                    ctPos += 13;
+                    while (ctPos < partHeaders.size() && partHeaders[ctPos] == ' ') ctPos++;
+                    size_t ctEnd = partHeaders.find("\r\n", ctPos);
+                    if (ctEnd != std::string::npos)
+                        file.content_type = partHeaders.substr(ctPos, ctEnd - ctPos);
+                    else
+                        file.content_type = partHeaders.substr(ctPos);
+                }
+
+                HANDLE hFile = INVALID_HANDLE_VALUE;
+                bool streamToDisk = !file.filename.empty();
+                if (streamToDisk) {
+                    uint64_t seq = m_tempFileSeq.fetch_add(1);
+                    std::wstring tempPath = tempDir + L"\\wt_up_" + std::to_wstring(GetTickCount64()) + L"_" + std::to_wstring(seq) + L".tmp";
+                    hFile = CreateFileW(tempPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                    if (hFile == INVALID_HANDLE_VALUE) {
+                        return false;
+                    }
+                    file.temp_file_path = tempPath;
+                    createdTempFiles.push_back(tempPath);
+                }
+
+                auto writeChunk = [&](const char* data, size_t len) -> bool {
+                    if (len == 0) return true;
+                    file.file_size += static_cast<uint64_t>(len);
+                    if (streamToDisk) {
+                        size_t writtenTotal = 0;
+                        while (writtenTotal < len) {
+                            DWORD chunk = static_cast<DWORD>((std::min)(len - writtenTotal, static_cast<size_t>(1024 * 1024)));
+                            DWORD written = 0;
+                            if (!WriteFile(hFile, data + writtenTotal, chunk, &written, nullptr) || written == 0) {
+                                return false;
+                            }
+                            writtenTotal += static_cast<size_t>(written);
+                        }
+                    } else {
+                        if (file.content.size() + len <= 4 * 1024 * 1024) {
+                            file.content.append(data, len);
+                        }
+                    }
+                    return true;
+                };
+
+                // READ_BODY loop
+                bool partDone = false;
+                while (true) {
+                    size_t idx = buf.find(searchStr);
+                    if (idx != std::string::npos) {
+                        if (!writeChunk(buf.data(), idx)) {
+                            if (hFile != INVALID_HANDLE_VALUE) CloseHandle(hFile);
+                            return false;
+                        }
+                        buf.erase(0, idx + 2); // now buf starts with delim
+                        if (hFile != INVALID_HANDLE_VALUE) CloseHandle(hFile);
+
+                        if (!file.name.empty() || !file.filename.empty()) {
+                            req.files[file.name] = file;
+                            req.file_list.push_back(file);
+                        }
+                        if (progressCb && req.path == "/upload" && hasContentLength && contentLength > 0) {
+                            progressCb(bytesProcessedFromSock, contentLength, file.filename);
+                        }
+                        partDone = true;
+                        state = EXPECT_BOUNDARY;
+                        break;
+                    }
+
+                    size_t keepTail = searchStr.size() - 1;
+                    if (buf.size() > keepTail) {
+                        size_t safeBytes = buf.size() - keepTail;
+                        if (!writeChunk(buf.data(), safeBytes)) {
+                            if (hFile != INVALID_HANDLE_VALUE) CloseHandle(hFile);
+                            return false;
+                        }
+                        buf.erase(0, safeBytes);
+                    }
+
+                    if (progressCb && req.path == "/upload" && hasContentLength && contentLength > 0) {
+                        ULONGLONG now = GetTickCount64();
+                        if (now - lastProgressTick >= 100) {
+                            lastProgressTick = now;
+                            progressCb(bytesProcessedFromSock, contentLength, file.filename);
+                        }
+                    }
+
+                    if (!recvMore()) {
+                        if (hFile != INVALID_HANDLE_VALUE) CloseHandle(hFile);
+                        return false;
+                    }
+                }
+                if (!partDone) return false;
+            }
+        }
+        return true;
     }
 
     void handleConnection(SOCKET sock, const std::string& remoteIp, int remotePort) {
-        // Set generous receive timeout (60s) for multi-file and large payload uploads
+        // Set generous per-chunk socket timeouts (60s) for large transfers
         DWORD tv = 60000;
         setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+        setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
 
-        std::string raw;
+        std::string rawHdr;
         char buf[65536];
-        size_t contentLength = 0;
-        bool headerDone = false;
+        size_t hdrEnd = std::string::npos;
 
         while (true) {
             int n = recv(sock, buf, sizeof(buf), 0);
             if (n <= 0) break;
-            raw.append(buf, n);
-
-            if (!headerDone) {
-                size_t hdrEnd = raw.find("\r\n\r\n");
-                if (hdrEnd != std::string::npos) {
-                    headerDone = true;
-                    // look for Content-Length
-                    std::string lower = raw.substr(0, hdrEnd);
-                    std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
-                    size_t clPos = lower.find("content-length:");
-                    if (clPos != std::string::npos) {
-                        size_t valStart = clPos + 15;
-                        size_t valEnd = lower.find("\r\n", valStart);
-                        contentLength = std::strtoul(lower.substr(valStart, valEnd - valStart).c_str(), nullptr, 10);
-                    }
-                }
-            }
-
-            if (headerDone) {
-                size_t hdrEnd = raw.find("\r\n\r\n");
-                if (raw.size() - (hdrEnd + 4) >= contentLength) {
-                    break; // got full body
-                }
-            }
+            rawHdr.append(buf, n);
+            hdrEnd = rawHdr.find("\r\n\r\n");
+            if (hdrEnd != std::string::npos) break;
+            if (rawHdr.size() > 65536) return;
         }
 
-        if (raw.empty()) return;
-
-        size_t hdrEnd = raw.find("\r\n\r\n");
         if (hdrEnd == std::string::npos) return;
 
-        std::string headerPart = raw.substr(0, hdrEnd);
-        std::string bodyPart = raw.substr(hdrEnd + 4);
+        std::string headerPart = rawHdr.substr(0, hdrEnd);
+        std::string bodyBuf = rawHdr.substr(hdrEnd + 4);
+        rawHdr.clear();
+        rawHdr.shrink_to_fit();
 
         Request req;
         req.remote_addr = remoteIp;
         req.remote_port = remotePort;
-        req.body = std::move(bodyPart);
 
         // Parse Request Line
         std::istringstream stream(headerPart);
@@ -346,65 +541,128 @@ private:
             }
         }
 
-        // Check multipart
-        auto ctIt = req.headers.find("Content-Type");
-        if (ctIt == req.headers.end()) {
-            for (const auto& h : req.headers) {
-                std::string lowerKey = h.first;
-                std::transform(lowerKey.begin(), lowerKey.end(), lowerKey.begin(), ::tolower);
-                if (lowerKey == "content-type") {
-                    ctIt = req.headers.find(h.first);
-                    break;
-                }
+        bool hasContentLength = false;
+        uint64_t contentLength = 0;
+        std::string contentTypeVal;
+        for (const auto& h : req.headers) {
+            std::string lk = detail::toLowerCopy(h.first);
+            if (lk == "content-length") {
+                hasContentLength = true;
+                contentLength = std::strtoull(h.second.c_str(), nullptr, 10);
+            } else if (lk == "content-type") {
+                contentTypeVal = h.second;
             }
         }
 
-        if (ctIt != req.headers.end() && ctIt->second.find("multipart/form-data") != std::string::npos) {
-            size_t bPos = ctIt->second.find("boundary=");
+        if (hasContentLength && bodyBuf.size() > contentLength) {
+            bodyBuf.resize(static_cast<size_t>(contentLength));
+        }
+
+        std::string boundary;
+        if (detail::toLowerCopy(contentTypeVal).find("multipart/form-data") != std::string::npos) {
+            std::string lowerCt = detail::toLowerCopy(contentTypeVal);
+            size_t bPos = lowerCt.find("boundary=");
             if (bPos != std::string::npos) {
-                std::string boundary = ctIt->second.substr(bPos + 9);
-                parseMultipart(req, boundary);
+                boundary = contentTypeVal.substr(bPos + 9);
+                size_t semi = boundary.find(';');
+                if (semi != std::string::npos) boundary = boundary.substr(0, semi);
+                while (!boundary.empty() && (boundary.front() == ' ' || boundary.front() == '"')) boundary.erase(0, 1);
+                while (!boundary.empty() && (boundary.back() == ' ' || boundary.back() == '"' || boundary.back() == '\r')) boundary.pop_back();
             }
+        }
+
+        std::vector<std::wstring> createdTempFiles;
+        bool bodyError = false;
+        if (!boundary.empty()) {
+            if (!parseMultipartStreaming(sock, bodyBuf, hasContentLength, contentLength, req, boundary, createdTempFiles)) {
+                bodyError = true;
+            }
+        } else if (hasContentLength && contentLength > 0) {
+            // Standard non-multipart body (e.g. JSON handshake), capped at 16 MB
+            uint64_t cappedLen = (std::min)(contentLength, static_cast<uint64_t>(16 * 1024 * 1024));
+            while (bodyBuf.size() < cappedLen) {
+                size_t toRead = static_cast<size_t>((std::min)(cappedLen - bodyBuf.size(), static_cast<uint64_t>(sizeof(buf))));
+                int n = recv(sock, buf, static_cast<int>(toRead), 0);
+                if (n <= 0) break;
+                bodyBuf.append(buf, n);
+            }
+            req.body = std::move(bodyBuf);
         }
 
         Response res;
         res.headers["Server"] = "WinTray-AirDrop/1.0";
         res.headers["Access-Control-Allow-Origin"] = "*";
+        res.headers["Connection"] = "close";
 
-        bool handled = false;
-        std::unique_lock<std::mutex> lock(m_mutex);
-        if (req.method == "GET") {
-            auto it = m_getHandlers.find(req.path);
-            if (it != m_getHandlers.end()) {
-                auto fn = it->second;
-                lock.unlock();
-                fn(req, res);
-                handled = true;
+        if (bodyError) {
+            for (const auto& tf : createdTempFiles) {
+                DeleteFileW(tf.c_str());
             }
-        } else if (req.method == "POST") {
-            auto it = m_postHandlers.find(req.path);
-            if (it != m_postHandlers.end()) {
-                auto fn = it->second;
-                lock.unlock();
-                fn(req, res);
-                handled = true;
+            res.status = 400;
+            res.set_content("Upload interrupted or malformed", "text/plain");
+        } else {
+            bool handled = false;
+            std::unique_lock<std::mutex> lock(m_mutex);
+            if (req.method == "GET") {
+                auto it = m_getHandlers.find(req.path);
+                if (it != m_getHandlers.end()) {
+                    auto fn = it->second;
+                    lock.unlock();
+                    fn(req, res);
+                    handled = true;
+                }
+            } else if (req.method == "POST") {
+                auto it = m_postHandlers.find(req.path);
+                if (it != m_postHandlers.end()) {
+                    auto fn = it->second;
+                    lock.unlock();
+                    fn(req, res);
+                    handled = true;
+                }
+            }
+
+            if (!handled) {
+                if (lock.owns_lock()) lock.unlock();
+                res.status = 404;
+                res.set_content("Not Found", "text/plain");
             }
         }
 
-        if (!handled) {
-            if (lock.owns_lock()) lock.unlock();
-            res.status = 404;
-            res.set_content("Not Found", "text/plain");
+        // Cleanup any unconsumed temp files created for this request
+        for (const auto& tf : createdTempFiles) {
+            if (GetFileAttributesW(tf.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                DeleteFileW(tf.c_str());
+            }
         }
 
-        std::string statusMsg = (res.status == 200) ? "OK" : (res.status == 404) ? "Not Found" : "Error";
-        std::string responseStr = "HTTP/1.1 " + std::to_string(res.status) + " " + statusMsg + "\r\n";
+        std::string statusMsg = (res.status == 200) ? "OK" : (res.status == 204) ? "No Content" : (res.status == 404) ? "Not Found" : "Error";
+        std::string headerStr = "HTTP/1.1 " + std::to_string(res.status) + " " + statusMsg + "\r\n";
         for (const auto& h : res.headers) {
-            responseStr += h.first + ": " + h.second + "\r\n";
+            headerStr += h.first + ": " + h.second + "\r\n";
         }
-        responseStr += "\r\n" + res.body;
+        headerStr += "\r\n";
 
-        send(sock, responseStr.data(), static_cast<int>(responseStr.size()), 0);
+        if (!detail::sendAll(sock, headerStr.data(), headerStr.size())) {
+            return;
+        }
+
+        if (!res.stream_file_path.empty()) {
+            HANDLE hFile = CreateFileW(res.stream_file_path.c_str(), GENERIC_READ,
+                                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                       nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+            if (hFile != INVALID_HANDLE_VALUE) {
+                std::vector<char> fileBuf(262144);
+                DWORD bytesRead = 0;
+                while (ReadFile(hFile, fileBuf.data(), static_cast<DWORD>(fileBuf.size()), &bytesRead, nullptr) && bytesRead > 0) {
+                    if (!detail::sendAll(sock, fileBuf.data(), static_cast<size_t>(bytesRead))) {
+                        break;
+                    }
+                }
+                CloseHandle(hFile);
+            }
+        } else if (!res.body.empty()) {
+            detail::sendAll(sock, res.body.data(), res.body.size());
+        }
     }
 };
 
@@ -420,7 +678,8 @@ class Client {
 private:
     std::string m_host;
     int m_port = 80;
-    int m_timeoutSec = 5;
+    int m_connTimeoutSec = 5;
+    int m_readTimeoutSec = 60;
 
 public:
     Client(const std::string& host, int port) : m_host(host), m_port(port) {
@@ -432,8 +691,8 @@ public:
         WSACleanup();
     }
 
-    void set_connection_timeout(int sec, int = 0) { m_timeoutSec = sec; }
-    void set_read_timeout(int sec, int = 0) { m_timeoutSec = sec; }
+    void set_connection_timeout(int sec, int = 0) { m_connTimeoutSec = sec; }
+    void set_read_timeout(int sec, int = 0) { m_readTimeoutSec = sec; }
 
     Result Post(const std::string& path, const std::string& body, const char* content_type) {
         std::map<std::string, std::string> headers;
@@ -441,25 +700,161 @@ public:
         return sendRequest("POST", path, headers, body);
     }
 
-    Result Post(const std::string& path, const MultipartFormDataItems& items) {
-        std::string boundary = "----WinTrayBoundary" + std::to_string(GetTickCount64());
-        std::string body;
-        for (const auto& item : items) {
-            body += "--" + boundary + "\r\n";
-            body += "Content-Disposition: form-data; name=\"" + item.name + "\"";
-            if (!item.filename.empty())
-                body += "; filename=\"" + item.filename + "\"";
-            body += "\r\n";
-            if (!item.content_type.empty())
-                body += "Content-Type: " + item.content_type + "\r\n";
-            body += "\r\n";
-            body += item.content + "\r\n";
+    Result PostFilesStream(const std::string& path,
+                           const std::vector<MultipartStreamFile>& files,
+                           std::function<void(uint64_t sent, uint64_t total)> onProgress = nullptr,
+                           std::string* outError = nullptr) {
+        Result result;
+        if (files.empty()) {
+            if (outError) *outError = "No files to send.";
+            return result;
         }
-        body += "--" + boundary + "--\r\n";
 
-        std::map<std::string, std::string> headers;
-        headers["Content-Type"] = "multipart/form-data; boundary=" + boundary;
-        return sendRequest("POST", path, headers, body);
+        std::string boundary = "----WinTrayBoundary" + std::to_string(GetTickCount64());
+        struct PreparedPart {
+            std::string header;
+            std::wstring filePath;
+            uint64_t fileSize = 0;
+        };
+
+        std::vector<PreparedPart> parts;
+        parts.reserve(files.size());
+
+        uint64_t totalContentLength = 0;
+        for (const auto& f : files) {
+            HANDLE hTest = CreateFileW(f.file_path.c_str(), GENERIC_READ,
+                                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                       nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (hTest == INVALID_HANDLE_VALUE) {
+                if (outError) *outError = "Cannot open file: " + f.filename;
+                return result;
+            }
+            LARGE_INTEGER fsz = {};
+            if (!GetFileSizeEx(hTest, &fsz) || fsz.QuadPart < 0) {
+                CloseHandle(hTest);
+                if (outError) *outError = "Cannot read file size: " + f.filename;
+                return result;
+            }
+            CloseHandle(hTest);
+
+            PreparedPart p;
+            p.filePath = f.file_path;
+            p.fileSize = static_cast<uint64_t>(fsz.QuadPart);
+            p.header = "--" + boundary + "\r\n";
+            p.header += "Content-Disposition: form-data; name=\"" + f.name + "\"";
+            if (!f.filename.empty()) p.header += "; filename=\"" + f.filename + "\"";
+            p.header += "\r\n";
+            if (!f.content_type.empty()) p.header += "Content-Type: " + f.content_type + "\r\n";
+            p.header += "\r\n";
+
+            totalContentLength += p.header.size() + p.fileSize + 2; // + "\r\n"
+            parts.push_back(std::move(p));
+        }
+
+        std::string closingBoundary = "--" + boundary + "--\r\n";
+        totalContentLength += closingBoundary.size();
+
+        SOCKET sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (sock == INVALID_SOCKET) {
+            if (outError) *outError = "Socket creation failed.";
+            return result;
+        }
+
+        DWORD rcvTv = static_cast<DWORD>(m_readTimeoutSec) * 1000;
+        DWORD sndTv = 60000; // 60s per chunk send
+        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rcvTv), sizeof(rcvTv));
+        setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&sndTv), sizeof(sndTv));
+
+        sockaddr_in addr = {};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(static_cast<u_short>(m_port));
+        inet_pton(AF_INET, m_host.c_str(), &addr.sin_addr);
+
+        if (connect(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
+            closesocket(sock);
+            if (outError) *outError = "Connection failed.";
+            return result;
+        }
+
+        std::string reqHdr = "POST " + path + " HTTP/1.1\r\n";
+        reqHdr += "Host: " + m_host + ":" + std::to_string(m_port) + "\r\n";
+        reqHdr += "Connection: close\r\n";
+        reqHdr += "Content-Type: multipart/form-data; boundary=" + boundary + "\r\n";
+        reqHdr += "Content-Length: " + std::to_string(totalContentLength) + "\r\n\r\n";
+
+        if (!detail::sendAll(sock, reqHdr.data(), reqHdr.size())) {
+            closesocket(sock);
+            if (outError) *outError = "Failed to send HTTP headers.";
+            return result;
+        }
+
+        std::vector<char> chunkBuf(262144); // 256 KB streaming buffer
+        uint64_t totalBytesSent = 0;
+        ULONGLONG lastCbTick = 0;
+
+        for (const auto& p : parts) {
+            if (!detail::sendAll(sock, p.header.data(), p.header.size())) {
+                closesocket(sock);
+                if (outError) *outError = "Connection lost while sending header.";
+                return result;
+            }
+            totalBytesSent += p.header.size();
+
+            HANDLE hFile = CreateFileW(p.filePath.c_str(), GENERIC_READ,
+                                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                       nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+            if (hFile == INVALID_HANDLE_VALUE) {
+                closesocket(sock);
+                if (outError) *outError = "Could not open file during transfer.";
+                return result;
+            }
+
+            uint64_t remainingFileBytes = p.fileSize;
+            while (remainingFileBytes > 0) {
+                DWORD toRead = static_cast<DWORD>((std::min)(remainingFileBytes, static_cast<uint64_t>(chunkBuf.size())));
+                DWORD bytesRead = 0;
+                if (!ReadFile(hFile, chunkBuf.data(), toRead, &bytesRead, nullptr) || bytesRead == 0) {
+                    CloseHandle(hFile);
+                    closesocket(sock);
+                    if (outError) *outError = "Disk read error during streaming.";
+                    return result;
+                }
+                if (!detail::sendAll(sock, chunkBuf.data(), static_cast<size_t>(bytesRead))) {
+                    CloseHandle(hFile);
+                    closesocket(sock);
+                    if (outError) *outError = "Network send failed during transfer.";
+                    return result;
+                }
+                remainingFileBytes -= static_cast<uint64_t>(bytesRead);
+                totalBytesSent += static_cast<uint64_t>(bytesRead);
+
+                if (onProgress) {
+                    ULONGLONG now = GetTickCount64();
+                    if (now - lastCbTick >= 100 || remainingFileBytes == 0) {
+                        lastCbTick = now;
+                        onProgress(totalBytesSent, totalContentLength);
+                    }
+                }
+            }
+            CloseHandle(hFile);
+
+            if (!detail::sendAll(sock, "\r\n", 2)) {
+                closesocket(sock);
+                if (outError) *outError = "Network send failed between files.";
+                return result;
+            }
+            totalBytesSent += 2;
+        }
+
+        if (!detail::sendAll(sock, closingBoundary.data(), closingBoundary.size())) {
+            closesocket(sock);
+            if (outError) *outError = "Failed to send closing boundary.";
+            return result;
+        }
+        totalBytesSent += closingBoundary.size();
+        if (onProgress) onProgress(totalBytesSent, totalContentLength);
+
+        return readResponse(sock);
     }
 
     Result Get(const std::string& path) {
@@ -472,43 +867,15 @@ public:
     }
 
 private:
-    Result sendRequest(const std::string& method, const std::string& path,
-                        const std::map<std::string, std::string>& headers, const std::string& body) {
+    Result readResponse(SOCKET sock) {
         Result result;
-        SOCKET sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-        if (sock == INVALID_SOCKET) return result;
-
-        DWORD tv = m_timeoutSec * 1000;
-        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
-        setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
-
-        sockaddr_in addr = {};
-        addr.sin_family = AF_INET;
-        addr.sin_port = htons(static_cast<u_short>(m_port));
-        inet_pton(AF_INET, m_host.c_str(), &addr.sin_addr);
-
-        if (connect(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
-            closesocket(sock);
-            return result;
-        }
-
-        std::string reqStr = method + " " + path + " HTTP/1.1\r\n";
-        reqStr += "Host: " + m_host + ":" + std::to_string(m_port) + "\r\n";
-        reqStr += "Connection: close\r\n";
-        reqStr += "Content-Length: " + std::to_string(body.size()) + "\r\n";
-        for (const auto& h : headers) {
-            reqStr += h.first + ": " + h.second + "\r\n";
-        }
-        reqStr += "\r\n" + body;
-
-        send(sock, reqStr.data(), static_cast<int>(reqStr.size()), 0);
-
         std::string rawResp;
         char buf[8192];
         while (true) {
             int n = recv(sock, buf, sizeof(buf), 0);
             if (n <= 0) break;
             rawResp.append(buf, n);
+            if (rawResp.size() > 16 * 1024 * 1024) break;
         }
         closesocket(sock);
 
@@ -521,12 +888,57 @@ private:
             if (sp1 != std::string::npos) {
                 size_t sp2 = hdr.find(' ', sp1 + 1);
                 if (sp2 != std::string::npos) {
-                    result.status = std::stoi(hdr.substr(sp1 + 1, sp2 - sp1 - 1));
+                    try {
+                        result.status = std::stoi(hdr.substr(sp1 + 1, sp2 - sp1 - 1));
+                    } catch (...) {
+                        result.status = 0;
+                    }
                 }
             }
         }
-
         return result;
+    }
+
+    Result sendRequest(const std::string& method, const std::string& path,
+                       const std::map<std::string, std::string>& headers, const std::string& body) {
+        Result result;
+        SOCKET sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (sock == INVALID_SOCKET) return result;
+
+        DWORD rcvTv = static_cast<DWORD>(m_readTimeoutSec) * 1000;
+        DWORD sndTv = static_cast<DWORD>((std::max)(m_connTimeoutSec, 15)) * 1000;
+        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rcvTv), sizeof(rcvTv));
+        setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&sndTv), sizeof(sndTv));
+
+        sockaddr_in addr = {};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(static_cast<u_short>(m_port));
+        inet_pton(AF_INET, m_host.c_str(), &addr.sin_addr);
+
+        if (connect(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
+            closesocket(sock);
+            return result;
+        }
+
+        std::string reqHdr = method + " " + path + " HTTP/1.1\r\n";
+        reqHdr += "Host: " + m_host + ":" + std::to_string(m_port) + "\r\n";
+        reqHdr += "Connection: close\r\n";
+        reqHdr += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+        for (const auto& h : headers) {
+            reqHdr += h.first + ": " + h.second + "\r\n";
+        }
+        reqHdr += "\r\n";
+
+        if (!detail::sendAll(sock, reqHdr.data(), reqHdr.size())) {
+            closesocket(sock);
+            return result;
+        }
+        if (!body.empty() && !detail::sendAll(sock, body.data(), body.size())) {
+            closesocket(sock);
+            return result;
+        }
+
+        return readResponse(sock);
     }
 };
 

@@ -526,7 +526,11 @@ void RenderCollapsedDockContent(HDC hdc, int width, int height, bool isDark, boo
             // Text: "Sending: [filename]" / "Receiving: [filename]"
             SelectObject(hdc, textFont);
             SetTextColor(hdc, isDark ? RGB(245, 248, 255) : RGB(20, 24, 32));
-            std::wstring transText = (isSend ? L"Sending: " : L"Receiving: ") + g_transfer.currentFileName;
+            std::wstring transText = (isSend ? L"Sending: " : L"Receiving: ") + g_transfer.GetFileName();
+            int pct = static_cast<int>(g_transfer.progress.load() * 100.0f);
+            if (pct > 0 && pct <= 100) {
+                transText += L" (" + std::to_wstring(pct) + L"%)";
+            }
             RECT textRc = {34, 0, width - 42, height - 4};
             DrawTextW(hdc, transText.c_str(), -1, &textRc, DT_SINGLELINE | DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
 

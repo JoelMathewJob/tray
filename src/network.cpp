@@ -426,6 +426,32 @@ void NetworkManager::HttpServerLoop() {
     m_httpServer = std::make_unique<httplib::Server>();
     auto& svr = *m_httpServer;
 
+    svr.set_upload_temp_dir_provider([]() {
+        std::wstring d = GetWinTrayTempDir();
+        CreateDirectoryW(d.c_str(), nullptr);
+        return d;
+    });
+
+    svr.set_upload_progress_callback([](uint64_t received, uint64_t total, const std::string& filename) {
+        g_transfer.isTransferring = true;
+        g_transfer.isSending = false;
+        if (!filename.empty()) {
+            std::wstring wfn = Utf8ToWide(filename);
+            size_t ls = wfn.find_last_of(L"\\/");
+            if (ls != std::wstring::npos) wfn = wfn.substr(ls + 1);
+            g_transfer.SetInfo(wfn);
+        } else {
+            g_transfer.SetInfo(L"Receiving files...");
+        }
+        if (total > 0) {
+            float p = static_cast<float>(received) / static_cast<float>(total);
+            g_transfer.progress = (std::min)(0.99f, (std::max)(0.01f, p));
+        }
+        if (g_mainHwnd && IsWindow(g_mainHwnd)) {
+            InvalidateRect(g_mainHwnd, nullptr, FALSE);
+        }
+    });
+
     // GET /favicon.ico -> 204 No Content
     svr.Get("/favicon.ico", [](const httplib::Request&, httplib::Response& res) {
         res.status = 204;
@@ -762,6 +788,7 @@ void NetworkManager::HttpServerLoop() {
         }
 
         if (uploadList.empty()) {
+            g_transfer.isTransferring = false;
             res.status = 400;
             res.set_content("No files attached", "text/plain");
             return;
@@ -769,40 +796,54 @@ void NetworkManager::HttpServerLoop() {
 
         g_transfer.isTransferring = true;
         g_transfer.isSending = false;
-        g_transfer.currentFileName = L"Receiving files...";
-        g_transfer.progress = 0.1f;
+        g_transfer.SetInfo(L"Saving received files...");
         g_transfer.startTime = GetTickCount64();
-
-        if (g_mainHwnd && IsWindow(g_mainHwnd)) {
-            InvalidateRect(g_mainHwnd, nullptr, FALSE);
-        }
 
         std::wstring tempDir = GetWinTrayTempDir();
         CreateDirectoryW(tempDir.c_str(), nullptr);
 
         std::wstring lastFileName = L"";
         size_t totalFiles = uploadList.size();
-        size_t fileIdx = 0;
+        size_t savedCount = 0;
 
-        for (const auto& file : uploadList) {
+        for (size_t fileIdx = 0; fileIdx < totalFiles; ++fileIdx) {
+            const auto& file = uploadList[fileIdx];
             std::string fileName = file.filename;
-            if (fileName.empty()) fileName = "shared_file_" + std::to_string(GetTickCount64()) + "_" + std::to_string(fileIdx);
+            if (fileName.empty()) {
+                fileName = "shared_file_" + std::to_string(GetTickCount64()) + "_" + std::to_string(fileIdx);
+            }
 
             std::wstring wFileName = Utf8ToWide(fileName);
-            lastFileName = wFileName;
-            g_transfer.currentFileName = wFileName;
-            g_transfer.progress = static_cast<float>(fileIdx + 1) / static_cast<float>(totalFiles);
-            fileIdx++;
+            size_t slash = wFileName.find_last_of(L"\\/");
+            if (slash != std::wstring::npos) wFileName = wFileName.substr(slash + 1);
+            if (wFileName.empty() || wFileName == L"." || wFileName == L"..") {
+                wFileName = L"shared_file_" + std::to_wstring(GetTickCount64()) + L"_" + std::to_wstring(fileIdx);
+            }
 
+            lastFileName = wFileName;
+            g_transfer.SetInfo(wFileName);
             std::wstring savePath = tempDir + L"\\" + wFileName;
 
-            std::ofstream out(savePath, std::ios::binary);
-            if (out.is_open()) {
-                out.write(file.content.data(), file.content.size());
-                out.close();
+            bool fileSaved = false;
+            if (!file.temp_file_path.empty()) {
+                if (MoveFileExW(file.temp_file_path.c_str(), savePath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED)) {
+                    fileSaved = true;
+                }
+            } else {
+                std::ofstream out(savePath, std::ios::binary);
+                if (out.is_open()) {
+                    out.write(file.content.data(), file.content.size());
+                    out.close();
+                    fileSaved = true;
+                }
+            }
 
-                // Add to tray dock
-                AddFileToTray(savePath, false, wFileName);
+            if (fileSaved) {
+                savedCount++;
+                if (g_mainHwnd && IsWindow(g_mainHwnd)) {
+                    auto* addReq = new TrayAddFileRequest{savePath, false, wFileName};
+                    PostMessageW(g_mainHwnd, WM_ADD_TRAY_FILE, 0, reinterpret_cast<LPARAM>(addReq));
+                }
             }
         }
 
@@ -813,18 +854,17 @@ void NetworkManager::HttpServerLoop() {
         MarkNotificationsCompleted(req.remote_addr);
 
         // Trigger Notification Toast and completion sound
-        std::wstring notifMsg = (totalFiles > 1)
-            ? (L"Received " + std::to_wstring(totalFiles) + L" files from phone!")
+        std::wstring notifMsg = (savedCount > 1)
+            ? (L"Received " + std::to_wstring(savedCount) + L" files!")
             : (L"Received: " + lastFileName);
         ShowActionToast(notifMsg, L"\xE896", RGB(52, 199, 89));
 
         if (g_mainHwnd && IsWindow(g_mainHwnd)) {
-            CalculateTargetSize(g_isExpanded);
             InvalidateRect(g_mainHwnd, nullptr, FALSE);
         }
 
         json resp;
-        resp["success"] = true;
+        resp["success"] = (savedCount > 0);
         resp["message"] = "Files uploaded successfully";
         res.set_content(resp.dump(), "application/json");
     });
@@ -877,16 +917,22 @@ void NetworkManager::HttpServerLoop() {
             fileName = diskFileName;
         }
 
-        std::ifstream file(filePath, std::ios::binary);
-        if (!file.is_open()) {
+        HANDLE hCheck = CreateFileW(filePath.c_str(), GENERIC_READ,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hCheck == INVALID_HANDLE_VALUE) {
             res.status = 404;
             res.set_content("Cannot open file on host", "text/plain");
             return;
         }
-
-        std::stringstream buffer;
-        buffer << file.rdbuf();
-        std::string content = buffer.str();
+        LARGE_INTEGER fsz = {};
+        if (!GetFileSizeEx(hCheck, &fsz) || fsz.QuadPart < 0) {
+            CloseHandle(hCheck);
+            res.status = 500;
+            res.set_content("Cannot read file size", "text/plain");
+            return;
+        }
+        CloseHandle(hCheck);
 
         std::string nameUtf8 = WideToUtf8(fileName);
 
@@ -957,7 +1003,7 @@ void NetworkManager::HttpServerLoop() {
         else if (ext == ".html" || ext == ".htm") mime = "text/html; charset=utf-8";
         else if (ext == ".apk") mime = "application/vnd.android.package-archive";
 
-        res.set_content(content, mime.c_str());
+        res.set_file_stream(filePath, static_cast<uint64_t>(fsz.QuadPart), mime.c_str());
     });
 
     // POST /request-transfer -> PC-to-PC Handshake (Tray Notification)
@@ -1012,7 +1058,12 @@ void NetworkManager::HttpServerLoop() {
     int boundPort = svr.bind_to_any_port("0.0.0.0", candidates);
     if (boundPort > 0) {
         m_httpPort = boundPort;
+        if (g_mainHwnd && IsWindow(g_mainHwnd)) {
+            InvalidateRect(g_mainHwnd, nullptr, FALSE);
+        }
         svr.listen_after_bind();
+    } else {
+        m_httpPort = 0;
     }
 }
 
@@ -1029,15 +1080,26 @@ bool NetworkManager::SendFilesToPeer(const std::string& peerIp, const std::vecto
     }
 
     ULONGLONG totalSize = 0;
-    std::vector<std::pair<std::wstring, ULONGLONG>> validFiles;
+    struct ValidFileInfo {
+        std::wstring path;
+        std::wstring bareName;
+        ULONGLONG size;
+    };
+    std::vector<ValidFileInfo> validFiles;
     for (const auto& fp : filePaths) {
-        std::ifstream testF(fp, std::ios::binary | std::ios::ate);
-        if (testF.is_open()) {
-            ULONGLONG sz = static_cast<ULONGLONG>(testF.tellg());
-            totalSize += sz;
-            size_t lastS = fp.find_last_of(L"\\/");
-            std::wstring bName = (lastS == std::wstring::npos) ? fp : fp.substr(lastS + 1);
-            validFiles.push_back({bName, sz});
+        HANDLE hTest = CreateFileW(fp.c_str(), GENERIC_READ,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                   nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hTest != INVALID_HANDLE_VALUE) {
+            LARGE_INTEGER fsz = {};
+            if (GetFileSizeEx(hTest, &fsz) && fsz.QuadPart >= 0) {
+                ULONGLONG sz = static_cast<ULONGLONG>(fsz.QuadPart);
+                totalSize += sz;
+                size_t lastS = fp.find_last_of(L"\\/");
+                std::wstring bName = (lastS == std::wstring::npos) ? fp : fp.substr(lastS + 1);
+                validFiles.push_back({fp, bName, sz});
+            }
+            CloseHandle(hTest);
         }
     }
 
@@ -1048,9 +1110,9 @@ bool NetworkManager::SendFilesToPeer(const std::string& peerIp, const std::vecto
 
     std::wstring displayFileName;
     if (validFiles.size() == 1) {
-        displayFileName = validFiles[0].first;
+        displayFileName = validFiles[0].bareName;
     } else {
-        displayFileName = validFiles[0].first + L" (+" + std::to_wstring(validFiles.size() - 1) + L" files)";
+        displayFileName = validFiles[0].bareName + L" (+" + std::to_wstring(validFiles.size() - 1) + L" files)";
     }
 
     std::wstring myName = g_settings.username;
@@ -1105,50 +1167,45 @@ bool NetworkManager::SendFilesToPeer(const std::string& peerIp, const std::vecto
         return false;
     }
 
-    // Step 2: Stream / Upload files via multipart POST /upload
+    // Step 2: Stream / Upload files via multipart POST /upload (constant memory)
     g_transfer.isTransferring = true;
     g_transfer.isSending = true;
-    g_transfer.currentFileName = displayFileName;
-    g_transfer.peerName = Utf8ToWide(peerIp);
-    g_transfer.progress = 0.1f;
+    g_transfer.SetInfo(displayFileName, Utf8ToWide(peerIp));
+    g_transfer.progress = 0.01f;
     g_transfer.startTime = GetTickCount64();
 
     if (g_mainHwnd && IsWindow(g_mainHwnd)) {
         InvalidateRect(g_mainHwnd, nullptr, FALSE);
     }
 
-    httplib::MultipartFormDataItems items;
-    for (size_t i = 0; i < filePaths.size(); ++i) {
-        const auto& fp = filePaths[i];
-        std::ifstream file(fp, std::ios::binary);
-        if (!file.is_open()) continue;
-
-        file.seekg(0, std::ios::end);
-        size_t fileSize = static_cast<size_t>(file.tellg());
-        file.seekg(0, std::ios::beg);
-
-        std::string content(fileSize, '\0');
-        file.read(&content[0], fileSize);
-        file.close();
-
-        size_t lastSlash = fp.find_last_of(L"\\/");
-        std::wstring bareName = (lastSlash == std::wstring::npos) ? fp : fp.substr(lastSlash + 1);
-
-        httplib::MultipartFormData item;
-        item.name = "file_" + std::to_string(i);
-        item.filename = WideToUtf8(bareName);
-        item.content = std::move(content);
-        item.content_type = "application/octet-stream";
-        items.push_back(std::move(item));
+    std::vector<httplib::MultipartStreamFile> streamFiles;
+    streamFiles.reserve(validFiles.size());
+    for (size_t i = 0; i < validFiles.size(); ++i) {
+        httplib::MultipartStreamFile sf;
+        sf.name = "file_" + std::to_string(i);
+        sf.file_path = validFiles[i].path;
+        sf.filename = WideToUtf8(validFiles[i].bareName);
+        sf.content_type = "application/octet-stream";
+        sf.file_size = validFiles[i].size;
+        streamFiles.push_back(std::move(sf));
     }
 
-    auto uploadRes = cli.Post("/upload", items);
+    std::string streamErr;
+    auto uploadRes = cli.PostFilesStream("/upload", streamFiles, [](uint64_t sent, uint64_t total) {
+        if (total > 0) {
+            float p = static_cast<float>(sent) / static_cast<float>(total);
+            g_transfer.progress = (std::min)(0.99f, (std::max)(0.01f, p));
+            if (g_mainHwnd && IsWindow(g_mainHwnd)) {
+                InvalidateRect(g_mainHwnd, nullptr, FALSE);
+            }
+        }
+    }, &streamErr);
 
     g_transfer.isTransferring = false;
     g_transfer.progress = 1.0f;
 
     if (!uploadRes || uploadRes.status != 200) {
-        outError = "Upload failed during streaming.";
+        outError = !streamErr.empty() ? streamErr : "Upload failed during streaming.";
         ShowActionToast(L"Send failed: " + displayFileName, L"\xE711", RGB(239, 68, 68));
         if (g_mainHwnd && IsWindow(g_mainHwnd)) {
             InvalidateRect(g_mainHwnd, nullptr, FALSE);

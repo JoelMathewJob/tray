@@ -13,6 +13,7 @@ constexpr int CORNER_RADIUS = 24;
 constexpr UINT_PTR ANIM_TIMER_ID = 42;
 constexpr int HOTKEY_TOGGLE_ID = 9001;
 constexpr UINT WM_DOWNLOAD_COMPLETE = WM_USER + 105;
+constexpr UINT WM_ADD_TRAY_FILE = WM_USER + 106;
 
 enum DockEdge
 {
@@ -117,6 +118,13 @@ struct DownloadResult
     std::wstring displayName;
 };
 
+struct TrayAddFileRequest
+{
+    std::wstring filePath;
+    bool isPinned = false;
+    std::wstring customName;
+};
+
 struct DiscoveredPeer
 {
     std::string ip;
@@ -162,9 +170,21 @@ struct FileTransferState {
     std::atomic<bool> isTransferring{false};
     std::atomic<bool> isSending{false};
     std::atomic<float> progress{0.0f};
+    std::mutex mtx;
     std::wstring currentFileName;
     std::wstring peerName;
     ULONGLONG startTime = 0;
+
+    void SetInfo(const std::wstring& fname, const std::wstring& peer = L"") {
+        std::lock_guard<std::mutex> lock(mtx);
+        currentFileName = fname;
+        if (!peer.empty()) peerName = peer;
+    }
+
+    std::wstring GetFileName() {
+        std::lock_guard<std::mutex> lock(mtx);
+        return currentFileName;
+    }
 };
 
 extern HWND g_mainHwnd;

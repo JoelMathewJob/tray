@@ -594,6 +594,20 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         return 0;
     }
 
+    case WM_ADD_TRAY_FILE:
+    {
+        auto *req = reinterpret_cast<TrayAddFileRequest *>(lParam);
+        if (req)
+        {
+            AddFileToTray(req->filePath, req->isPinned, req->customName);
+            delete req;
+            CalculateTargetSize(g_isExpanded);
+            SetTimer(hwnd, ANIM_TIMER_ID, 12, nullptr);
+            InvalidateRect(hwnd, nullptr, TRUE);
+        }
+        return 0;
+    }
+
     case WM_KEYDOWN:
     {
         if (wParam == VK_DELETE)
